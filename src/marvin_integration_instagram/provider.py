@@ -20,6 +20,8 @@ from urllib.parse import urlencode
 from marvin_integration_sdk import (
     CATEGORY_DESTINATION,
     CredentialField,
+    ErrorPolicy,
+    Handle,
     IntegrationContext,
     IntegrationError,
     IntegrationProvider,
@@ -47,6 +49,46 @@ PUBLISH_WAIT_SECONDS = 60
 MAX_CAROUSEL = 10
 CAPTION_MAX = 2200
 ALT_MAX = 1000  # Meta's limit for an image's alt text (verify against the current docs)
+MAX_COMMENT_PAGES = 20  # per post (and per comment's replies) and poll
+GRAPH_HOST = "https://graph.instagram.com/"
+ERROR_TEXT_LIMIT = 200
+
+# Error codes this provider raises (the SDK's IntegrationError.code), the same names as the Facebook plugin's: both are
+# Meta's Graph API. `error_policy` says which an admin is told about.
+CODE_UNSUPPORTED = "unsupported"  # what Instagram (or the contract) can't do: refused before any call
+CODE_AUTH = "auth"  # the token is invalid or expired
+CODE_PERMISSION = "permission_denied"
+CODE_RATE_LIMIT = "rate_limited"
+CODE_BLOCKED = "blocked"
+CODE_REQUEST = "invalid_request"
+CODE_UNKNOWN = "unknown"
+
+# Graph error `code` → ours (https://developers.facebook.com/docs/graph-api/guides/error-handling — verify for new versions).
+_GRAPH_CODES = {190: CODE_AUTH, 102: CODE_AUTH, 10: CODE_PERMISSION, 368: CODE_BLOCKED, 100: CODE_REQUEST}
+_RATE_LIMIT_CODES = {4, 17, 32, 341, 613}
+_SUBCODES = {2018278: CODE_UNSUPPORTED}  # a message sent outside the 24-hour window (verify)
+
+
+def _graph_error(resp) -> IntegrationError:
+    """A readable IntegrationError from a failed Graph response. Graph answers ``{"error": {"message", "code", ...}}``."""
+    message, code, subcode = resp.text[:ERROR_TEXT_LIMIT], None, None
+    try:
+        err = (resp.json() or {}).get("error") or {}
+        message, code, subcode = str(err.get("message") or message), err.get("code"), err.get("error_subcode")
+    except (ValueError, AttributeError):
+        pass
+    kind = CODE_UNKNOWN
+    if isinstance(subcode, int) and subcode in _SUBCODES:
+        kind = _SUBCODES[subcode]
+    elif isinstance(code, int):
+        if code in _RATE_LIMIT_CODES:
+            kind = CODE_RATE_LIMIT
+        elif 200 <= code <= 299:  # 200–299: permissions
+            kind = CODE_PERMISSION
+        else:
+            kind = _GRAPH_CODES.get(code, CODE_UNKNOWN)
+    suffix = ", ".join(f"{name} {value}" for name, value in (("code", code), ("subcode", subcode)) if value is not None)
+    return IntegrationError(f"Instagram API error: HTTP {resp.status_code}: {message}{f' ({suffix})' if suffix else ''}", code=kind)
 
 
 def _parse_ts(value: str | None) -> datetime | None:
@@ -62,17 +104,27 @@ def _parse_ts(value: str | None) -> datetime | None:
             return None
 
 
+_YES = ("true", "1", "yes", "y", "on")
+_NO = ("false", "0", "no", "n", "off")
+
+
 def _flag(value, default: bool) -> bool:
-    """A boolean argument. Workflow templates can hand over "false" as text, which bool() would read as true."""
+    """A yes/no argument. Workflow templates can hand over "false" as text, which bool() would read as true. Blank is "not
+    given" (``default``); any other word is refused, since guessing wrong can make a private message public."""
     if value is None:
         return default
     if isinstance(value, str):
-        return value.strip().lower() not in ("", "false", "0", "no", "off")
+        word = value.strip().lower()
+        if not word:
+            return default
+        if word in _YES or word in _NO:
+            return word in _YES
+        raise _unsupported(f"{value!r} is not yes or no.")
     return bool(value)
 
 
 def _unsupported(message: str) -> IntegrationError:
-    return IntegrationError(message, code="unsupported")
+    return IntegrationError(message, code=CODE_UNSUPPORTED)
 
 
 def _refusal(urls: list[str], caption: str) -> str | None:
@@ -93,6 +145,8 @@ class InstagramProvider(IntegrationProvider):
     description = "Post to Instagram, and read, reply to (privately or publicly), hide and delete the comments on your posts. Keyword auto-replies are Social's, in Marvin."
     category = CATEGORY_DESTINATION
     icon = "📸"
+    # Nothing is retried (Meta's publishing has no idempotency key), but an admin hears of what needs them.
+    error_policy: ClassVar[ErrorPolicy] = {CODE_AUTH: Handle(notify=True), CODE_RATE_LIMIT: Handle(notify=True)}
     # Meta's webhooks, for an incoming webhook in Marvin: it checks the URL with a GET (hub.mode / hub.challenge /
     # hub.verify_token — the WebSub handshake) before it delivers, then signs each delivery with the app secret.
     verification_schemes: ClassVar[dict[str, dict]] = {
@@ -514,11 +568,11 @@ class InstagramProvider(IntegrationProvider):
     @staticmethod
     def _json_or_raise(resp) -> dict:
         if not resp.ok:
-            raise ValueError(f"Instagram API error: HTTP {resp.status_code}: {resp.text[:200]}")
+            raise _graph_error(resp)
         try:
-            return resp.json()
-        except ValueError:  # an empty or non-JSON body on a success status
-            return {}
+            return resp.json() or {}
+        except ValueError as e:  # a gateway's HTML page, say: not an answer, so not a success
+            raise IntegrationError(f"Instagram API error: HTTP {resp.status_code}: unreadable reply.", code=CODE_UNKNOWN) from e
 
     def _get_json(self, ctx: IntegrationContext, url: str) -> dict:
         return self._json_or_raise(ctx.http.get(url, headers=self._auth(ctx)))
@@ -542,23 +596,43 @@ class InstagramProvider(IntegrationProvider):
         }
         return {**row, "parent_id": parent_id} if parent_id else row
 
-    def _list_comments(self, ctx: IntegrationContext, media_id: str, *, replies: bool = False) -> list[dict]:
-        """A post's comments. With `replies`, the replies under each comment follow it, marked with `parent_id`
-        (only the first page of replies per comment, as with the comments themselves)."""
+    def _pages(self, ctx: IntegrationContext, data: dict, seen_at: datetime | None):
+        """The rows of a paged Graph answer, following ``paging.next`` so the cursor never moves past a comment that was not
+        read. It stops at a newest-first page that reaches back past ``seen_at`` (the newest one already handed out)."""
+        for _ in range(MAX_COMMENT_PAGES):
+            page = data.get("data") or []
+            yield from page
+            url = str((data.get("paging") or {}).get("next") or "")
+            # The token goes with the request, so only Graph's own next-page links are followed.
+            if not url.startswith(GRAPH_HOST):
+                return
+            # Meta doesn't promise an order, so only a page that shows it runs newest first may end the paging early.
+            stamps = [ts for c in page if (ts := _parse_ts(c.get("timestamp")))]
+            if seen_at and stamps and stamps[0] > stamps[-1] and stamps[-1] < seen_at:
+                return
+            data = self._get_json(ctx, url)
+        ctx.logger.warning("instagram: over %d pages of comments on one post; the rest are not read", MAX_COMMENT_PAGES)
+
+    def _list_comments(self, ctx: IntegrationContext, media_id: str, *, replies: bool = False, seen_at: datetime | None = None) -> list[dict]:
+        """A post's comments; without ``seen_at`` (the first poll) the first page. With `replies`, the replies under each
+        comment follow it, marked with `parent_id`."""
         fields = COMMENT_FIELDS_WITH_REPLIES if replies else COMMENT_FIELDS
         url = f"{self._base(ctx)}/{media_id}/comments?fields={fields}&limit={COMMENTS_PAGE_SIZE}"
+        data = self._get_json(ctx, url)
         rows: list[dict] = []
-        for c in self._get_json(ctx, url).get("data") or []:
+        for c in self._pages(ctx, data, seen_at) if seen_at else data.get("data") or []:
             rows.append(self._comment_row(c, media_id))
             if replies:
-                rows.extend(self._comment_row(r, media_id, str(c.get("id"))) for r in (c.get("replies") or {}).get("data") or [])
+                under = c.get("replies") or {}
+                found = self._pages(ctx, under, None) if seen_at else under.get("data") or []
+                rows.extend(self._comment_row(r, media_id, str(c.get("id"))) for r in found)
         return rows
 
-    def _recent_comments(self, ctx: IntegrationContext, *, thread: bool = False) -> list[dict]:
+    def _recent_comments(self, ctx: IntegrationContext, *, thread: bool = False, seen_at: datetime | None = None) -> list[dict]:
         """Comments on the latest posts. With `thread`, replies come too and each row carries its post's permalink."""
         comments: list[dict] = []
         for media in self._list_media(ctx, MEDIA_FIELDS_WITH_LINK if thread else MEDIA_FIELDS):
-            rows = self._list_comments(ctx, str(media.get("id")), replies=thread)
+            rows = self._list_comments(ctx, str(media.get("id")), replies=thread, seen_at=seen_at)
             if thread:
                 rows = [{**r, "post_url": media.get("permalink")} for r in rows]
             comments.extend(rows)
@@ -574,13 +648,18 @@ class InstagramProvider(IntegrationProvider):
     def check(self, ctx: IntegrationContext) -> tuple[str, str | None]:
         if not ctx.secret:
             return ("unconfigured", "Missing access token.")
-        if not self._cfg(ctx).get("ig_user_id"):
+        user_id = str(self._cfg(ctx).get("ig_user_id") or "").strip()
+        if not user_id:
             return ("unconfigured", "Missing Instagram user ID.")
         try:
-            resp = ctx.http.get(f"{self._base(ctx)}/me?fields=user_id,username", headers=self._auth(ctx))
+            data = self._get_json(ctx, f"{self._base(ctx)}/me?fields=user_id,username")
         except Exception as e:  # noqa: BLE001
             return ("error", str(e))
-        return ("ok", None) if resp.ok else ("error", f"HTTP {resp.status_code}: {resp.text[:200]}")
+        found = str(data.get("user_id") or "")
+        # A numeric id must come back unchanged: publishing and messages go to /{ig_user_id}/...
+        if user_id.isdigit() and found and found != user_id:
+            return ("error", f"The token belongs to Instagram user {found}, not {user_id}.")
+        return ("ok", None)
 
     def run_action(self, key: str, args: dict, ctx: IntegrationContext) -> dict:
         handler = {
@@ -660,7 +739,7 @@ class InstagramProvider(IntegrationProvider):
         urls = [str(u) for u in (args.get("image_urls") or []) if u] or ([str(args["image_url"])] if args.get("image_url") else [])
         if not urls:
             raise ValueError("publish_media needs 'image_url' (one picture) or 'image_urls' (2–10 for a carousel).")
-        return self._publish(ctx, urls, str(args.get("caption") or ""), None, bool(args.get("dry_run", True)))
+        return self._publish(ctx, urls, str(args.get("caption") or ""), None, _flag(args.get("dry_run"), True))
 
     def _publish(self, ctx: IntegrationContext, urls: list[str], caption: str, alts: list[str] | None, dry_run: bool) -> dict:
         """One picture or a carousel to the feed: what publish_media and post share. `alts` is one alt text per picture
@@ -677,7 +756,9 @@ class InstagramProvider(IntegrationProvider):
         if dry_run:
             return {"dry_run": True, "published": False, "would_publish": plan, "quota": quota}
         if quota and quota["remaining"] == 0:
-            raise ValueError(f"Instagram's publishing limit is used up ({quota['limit']} posts per 24 hours); try again later.")
+            raise IntegrationError(
+                f"Instagram's publishing limit is used up ({quota['limit']} posts per 24 hours); try again later.", code=CODE_RATE_LIMIT
+            )
 
         def picture(url: str, alt: str, **extra) -> dict:
             return {"image_url": url, **({"alt_text": alt} if alt else {}), **extra}
@@ -724,7 +805,7 @@ class InstagramProvider(IntegrationProvider):
         caption = f"{text}\n\n{link}" if link and link not in text else text
         if problem := _refusal(urls, caption):
             raise IntegrationError(problem, code="unsupported")
-        out = self._publish(ctx, urls, caption, alts, bool(args.get("dry_run", False)))
+        out = self._publish(ctx, urls, caption, alts, _flag(args.get("dry_run"), False))
         if out["published"]:
             return {
                 "posted": True,
@@ -763,13 +844,15 @@ class InstagramProvider(IntegrationProvider):
         if not wanted:
             raise _unsupported("Instagram can't list mentions by polling; ask for comment or reply.")
         since = args.get("since") or None
+        seen_at = None
         if since:
             try:
-                decode_cursor(str(since))
+                newest, _ids = decode_cursor(str(since))
+                seen_at = datetime.fromisoformat(newest) if newest else None
             except ValueError as e:
                 raise IntegrationError(str(e), code="invalid_cursor") from e
 
-        items = [i for row in self._recent_comments(ctx, thread=True) if (i := to_item(row)) and i["kind"] in wanted]
+        items = [i for row in self._recent_comments(ctx, thread=True, seen_at=seen_at) if (i := to_item(row)) and i["kind"] in wanted]
         page, cursor = page_after(items, str(since) if since else None, limit)
         return {"items": page, "cursor": cursor}
 

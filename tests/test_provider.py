@@ -59,7 +59,8 @@ class _StubHttp:
 
 def _graph_http(**kw):
     return _StubHttp(
-        routes={"/me/media": MEDIA, "/m1/comments": COMMENTS["m1"], "/m2/comments": COMMENTS["m2"], "/me?": {"user_id": "1", "username": "me"}}, **kw
+        routes={"/me/media": MEDIA, "/m1/comments": COMMENTS["m1"], "/m2/comments": COMMENTS["m2"], "/me?": {"user_id": "1789", "username": "me"}},
+        **kw,
     )
 
 
@@ -171,3 +172,8 @@ def test_the_post_on_publish_recipe_asks_first_then_posts_the_main_picture():
     assert keep["metadata"]["instagram_permalink"] == "${steps.post.output.permalink}" and keep["when"]["field"] == "steps.post.output.published"
     assert {"field": "entry.image", "op": "exists"} in recipe.definition["conditions"]  # no picture, no ask
     assert set(recipe.variables) == {"entry_type", "instagram_integration", "hashtags"}
+
+
+def test_check_refuses_a_token_for_another_account():
+    status, message = InstagramProvider().check(_ctx(ig_user_id="4242"))
+    assert status == "error" and "1789" in message and "4242" in message

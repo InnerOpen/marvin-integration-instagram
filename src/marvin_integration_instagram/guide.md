@@ -122,16 +122,16 @@ them. Write the rules again under Social › Instagram › Rules.
 - Send a second DM to the same comment, or reply to a comment older than 7 days.
 - Send DMs to people who commented but are not allowed under your app's access level (see **Reach**).
 - React instantly: new comments are picked up on Marvin's next poll (every 5 minutes).
-- Read more than the latest *Posts to scan* posts, or more than 50 comments of one post.
+- Read more than the latest *Posts to scan* posts, or, on the first poll, more than the first 50 comments of one post.
 
 ## When it fails
 
-This integration does not declare error codes or an error policy, so a failed action carries the code `unknown` and
-nothing is retried automatically. The messages:
+A failure from Instagram carries a code Marvin can read (`${error.code}`): `auth` (Graph code 190), `permission_denied`
+(10, 200–299), `rate_limited` (4, 17, 32, 341, 613, or the publishing limit), `blocked` (368), `invalid_request` (100) or
+`unknown`. An admin is told about `auth` and `rate_limited`; nothing is retried automatically. The messages:
 
 - **"No Instagram access token configured."**: the credential is empty. Paste the token on the integration card.
-- **"Instagram API error: HTTP <n>: …"**: Meta refused a read (comments, media, refresh); the start of Meta's
-  response follows. If it is about the token, generate a new long-lived token and paste it on the integration card.
+- **"Instagram API error: HTTP <n>: …"**: Meta refused a call; its own message and code follow. If it is about the token, generate a new long-lived token and paste it on the integration card.
 - **`unsupported`** (a refusal before anything is sent): a private reply to a comment older than 7 days or to your own
   comment, only `mention` asked of **Read comments and replies**, or an unknown comment kind.
 - **`invalid_cursor`**: `since` is not a cursor this plugin returned; start again without it.
