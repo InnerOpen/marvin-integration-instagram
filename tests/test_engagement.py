@@ -361,3 +361,117 @@ def test_message_dry_run_sends_nothing_and_a_handle_alone_is_refused():
     with pytest.raises(IntegrationError) as err:
         _run("message", {"to": {"handle": "alice"}, "text": "Hi"})
     assert err.value.code == "unsupported"
+
+
+# ── a busy post, unreadable replies, yes/no words, coded failures ─────────
+
+
+def _comment(i, minutes_ago, **extra):
+    return {"id": f"c{i}", "text": "hi", "username": "fan", "from": {"id": f"u{i}"}, "timestamp": _ts(minutes_ago=minutes_ago), **extra}
+
+
+ONE_POST = {"data": [{"id": "m1"}]}
+
+
+def test_comments_follow_the_next_page_back_to_the_cursor():
+    """More new comments than one page holds: the older ones must not be skipped by the cursor moving past them."""
+    cursor = encode_cursor(_iso(minutes_ago=100), ["c_old"])
+    routes = {
+        "/me/media": ONE_POST,
+        "after=p2": {"data": [_comment(2, 20), _comment(1, 30), _comment(0, 200)], "paging": {"next": f"{BASE}/x?after=p3"}},
+        "/m1/comments": {"data": [_comment(4, 5), _comment(3, 10)], "paging": {"next": f"{BASE}/m1/comments?after=p2"}},
+    }
+    http = _Http(routes)
+    out = _run("comments", {"since": cursor, "limit": 2}, http=http)
+    assert [i["id"] for i in out["items"]] == ["c1", "c2"]
+    assert not any("after=p3" in u for u in http.gets)
+    out = _run("comments", {"since": out["cursor"]}, http=_Http(routes))
+    assert [i["id"] for i in out["items"]] == ["c3", "c4"]
+
+
+def test_comments_read_on_when_the_pages_run_oldest_first():
+    cursor = encode_cursor(_iso(minutes_ago=100), [])
+    routes = {
+        "/me/media": ONE_POST,
+        "after=p2": {"data": [_comment(2, 20), _comment(3, 10)]},
+        "/m1/comments": {"data": [_comment(0, 200), _comment(1, 150)], "paging": {"next": f"{BASE}/m1/comments?after=p2"}},
+    }
+    out = _run("comments", {"since": cursor}, http=_Http(routes))
+    assert [i["id"] for i in out["items"]] == ["c2", "c3"]
+
+
+def test_comments_follow_the_next_page_of_replies():
+    cursor = encode_cursor(_iso(minutes_ago=100), [])
+    replies = {"data": [_comment("r1", 20)], "paging": {"next": f"{BASE}/c1/replies?after=r"}}
+    routes = {
+        "/me/media": ONE_POST,
+        "after=r": {"data": [_comment("r2", 10)]},
+        "/m1/comments": {"data": [_comment(1, 30, replies=replies)]},
+    }
+    out = _run("comments", {"since": cursor}, http=_Http(routes))
+    assert [i["id"] for i in out["items"]] == ["c1", "cr1", "cr2"]
+
+
+def test_comments_never_send_the_token_to_another_host():
+    cursor = encode_cursor(_iso(minutes_ago=100), [])
+    routes = {"/me/media": ONE_POST, "/m1/comments": {"data": [_comment(1, 5)], "paging": {"next": "https://example.net/next"}}}
+    http = _Http(routes)
+    _run("comments", {"since": cursor}, http=http)
+    assert not any("example.net" in u for u in http.gets)
+
+
+class _HtmlHttp(_Http):
+    """A proxy's HTML page with a 200."""
+
+    def get(self, url, *, headers=None, timeout=15):
+        return Response(status_code=200, content=b"<html>gateway</html>")
+
+    def post(self, url, *, json=None, data=None, headers=None, timeout=15):
+        return Response(status_code=200, content=b"<html>gateway</html>")
+
+    def delete(self, url, *, headers=None, timeout=15):
+        return Response(status_code=200, content=b"<html>gateway</html>")
+
+
+@pytest.mark.parametrize(("action", "args"), [("comments", {}), ("delete_comment", {"comment_id": "c1"}), ("hide", {"comment_id": "c1"})])
+def test_an_unreadable_reply_is_a_failure_not_a_success(action, args):
+    with pytest.raises(IntegrationError, match="unreadable"):
+        _run(action, args, http=_HtmlHttp())
+
+
+class _GraphError(_Http):
+    def __init__(self, status, code):
+        super().__init__()
+        self.failure = Response(status_code=status, content=json_module.dumps({"error": {"message": "No.", "code": code}}).encode())
+
+    def get(self, url, *, headers=None, timeout=15):
+        return self.failure
+
+
+@pytest.mark.parametrize(("status", "graph_code", "code"), [(400, 190, "auth"), (403, 200, "permission_denied"), (400, 4, "rate_limited")])
+def test_a_graph_failure_carries_a_code(status, graph_code, code):
+    with pytest.raises(IntegrationError, match="No.") as exc:
+        _run("comments", http=_GraphError(status, graph_code))
+    assert exc.value.code == code
+
+
+def test_an_expired_token_and_a_rate_limit_notify_an_admin():
+    from marvin_integration_sdk import resolve_policy
+
+    for code in ("auth", "rate_limited"):
+        handle = resolve_policy(InstagramProvider, "post", code)
+        assert handle.notify and handle.retry is None
+
+
+@pytest.mark.parametrize("word", ["on", "y", "yes", "TRUE"])
+def test_a_private_reply_asked_for_in_words_stays_private(word):
+    out = _run("reply", {"comment_id": "c1", "text": "hi", "private": word, "dry_run": True}, http=_Http({"/c1?": {"id": "c1"}}))
+    assert out["private"] is True
+
+
+@pytest.mark.parametrize("name", ["private", "dry_run"])
+def test_a_word_that_is_neither_yes_nor_no_is_refused_before_any_call(name):
+    http = _Http()
+    with pytest.raises(IntegrationError, match="yes or no") as exc:
+        _run("reply", {"comment_id": "c1", "text": "hi", name: "maybe"}, http=http)
+    assert exc.value.code == "unsupported" and http.posts == []
